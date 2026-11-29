@@ -1,4 +1,4 @@
-"""判分：支持 Antigravity（默认 Hydrogen 4）、Codex 官方 CLI 与本地网桥。
+"""判分：直接调用 Antigravity、Codex 或 DeepSeek Harness。
 
 特性：
 - 默认使用 Antigravity 官方 CLI + Gemini 4 Hydrogen（`gemini-4-hydrogen`）
@@ -9,8 +9,8 @@
 from __future__ import annotations
 
 import atexit
-import base64
 import json
+import math
 import os
 import queue
 import re
@@ -19,16 +19,18 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.request
+from importlib.util import find_spec
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
-BRIDGE = os.environ.get("ZHIXUE_BRIDGE", "http://127.0.0.1:8788/v1/chat/completions")
-DEFAULT_MODEL = os.environ.get("ZHIXUE_MODEL", "gemini-4-hydrogen")
+CONFIGURED_MODEL = os.environ.get("ZHIXUE_MODEL")
+DEFAULT_MODEL = CONFIGURED_MODEL or "gemini-4-hydrogen"
 DEFAULT_PROVIDER = os.environ.get("ZHIXUE_PROVIDER", "antigravity")
 DEFAULT_REASONING_EFFORT = os.environ.get("ZHIXUE_REASONING_EFFORT", "low")
 DEFAULT_SESSION_TURNS = max(1, int(os.environ.get("ZHIXUE_SESSION_TURNS", "15") or "15"))
+
+_PROVIDER_ALIASES = {"agy": "antigravity", "dsh": "deepseek", "deepseek-harness": "deepseek"}
+_PROVIDER_CLIS = {"antigravity": "agy", "codex": "codex"}
+PROVIDER_CHOICES = ("auto", *_PROVIDER_CLIS, "deepseek", *_PROVIDER_ALIASES)
 
 _MODEL_ALIASES = {
     "hydrogen4": "gemini-4-hydrogen",
@@ -92,68 +94,57 @@ def active_model(model: str, reasoning_effort: str | None = None) -> str:
     return norm
 
 
-def _bridge_models_url() -> str:
-    parts = urlsplit(BRIDGE)
-    return urlunsplit((parts.scheme, parts.netloc, "/v1/models", "", ""))
-
-
-def _urlopen(req_or_url, timeout: float):
-    """支持测试 monkeypatch judge.urlopen，同时真实运行时绕过系统代理。"""
-    if urlopen is not urllib.request.urlopen:
-        return urlopen(req_or_url, timeout=timeout)
-    return build_opener(ProxyHandler({})).open(req_or_url, timeout=timeout)
-
-
-def _bridge_available() -> bool:
-    """快速探测本地网桥 `/v1/models` 是否在线。"""
-    try:
-        _urlopen(_bridge_models_url(), timeout=2.0)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def resolve_provider(provider: str = "auto") -> str:
-    """解析模型通道：显式值严格校验自身；`auto` 按 bridge → codex → antigravity 顺序选择。"""
+def resolve_provider(provider: str = "auto", model: str | None = None) -> str:
+    """在判分前选定直连通道。模型调用失败时仍使用该通道。"""
     provider = (provider or "auto").lower()
-    if provider not in {"auto", "bridge", "codex", "antigravity"}:
-        raise ValueError(f"未知 provider: {provider}（可选 auto/bridge/codex/antigravity）")
-    if provider == "bridge":
-        return "bridge"
-    if provider == "codex":
+    provider = _PROVIDER_ALIASES.get(provider, provider)
+    if provider == "auto":
+        name = model.strip().lower() if model else ""
+        if name.startswith("deepseek"):
+            return resolve_provider("deepseek")
+        if name.startswith(("gemini", "hydrogen", "claude")):
+            return resolve_provider("antigravity")
+        if name.startswith("gpt-"):
+            return resolve_provider("codex")
         if shutil.which("codex"):
             return "codex"
-        raise RuntimeError("未找到官方 Codex CLI：请确认 codex.exe 已安装并已登录")
-    if provider == "antigravity":
         if shutil.which("agy"):
             return "antigravity"
-        raise RuntimeError("未找到可确认的官方 Antigravity CLI：请安装/配置 agy.exe")
+        if find_spec("deepseek_harness") is not None and os.environ.get("DEEPSEEK_API_KEY", "").strip():
+            return "deepseek"
+        raise RuntimeError("找不到可用的直连通道，请配置 agy、codex 或 DeepSeek Harness。")
+    if provider in _PROVIDER_CLIS:
+        command = _PROVIDER_CLIS[provider]
+        if not shutil.which(command):
+            raise RuntimeError(f"未找到 {provider} CLI，请安装并登录，并将 {command} 加入 PATH。")
+        return provider
+    if provider == "deepseek":
+        if find_spec("deepseek_harness") is None:
+            raise RuntimeError("未安装 DeepSeek Harness Python SDK，请运行 setup.ps1 -WithDeepSeek。")
+        if not os.environ.get("DEEPSEEK_API_KEY", "").strip():
+            raise RuntimeError("DeepSeek Harness 通道需要在当前终端设置 DEEPSEEK_API_KEY。")
+        return provider
+    raise ValueError(f"未知 provider：{provider}。可选值为 {', '.join(PROVIDER_CHOICES)}。")
 
-    if _bridge_available():
-        return "bridge"
-    if shutil.which("codex"):
-        return "codex"
-    if shutil.which("agy"):
-        return "antigravity"
-    raise RuntimeError("未找到可用的模型调用通道（bridge/codex/antigravity）")
+
+def provider_model(provider: str, model: str | None) -> str | None:
+    if model and model.strip() and model.strip().lower() != "default":
+        return normalize_model(model)
+    if provider == "deepseek":
+        return "deepseek-flash"
+    if provider == "codex":
+        return None
+    return DEFAULT_MODEL
 
 
-_DEFAULT_RESOLVE_PROVIDER = resolve_provider
-
-
-def select_provider(provider: str = "auto", model: str = "") -> str:
-    """支持按模型系列优先直连 Antigravity，同时兼容单参 `resolve_provider` 的测试替身。"""
-    if resolve_provider is not _DEFAULT_RESOLVE_PROVIDER:
-        return resolve_provider(provider)
-    norm = normalize_model(model).lower() if model else ""
-    if (provider or "auto").lower() == "auto" and norm.startswith(("gemini-4", "hydrogen", "gemini", "claude")):
-        if shutil.which("agy"):
-            return "antigravity"
-    return resolve_provider(provider)
+def model_label(provider: str, model: str | None, effort: str | None) -> str:
+    selected_model = provider_model(provider, model)
+    if provider in {"antigravity", "agy"}:
+        return active_model(selected_model, effort)
+    return selected_model or "Codex CLI 默认模型"
 
 
 def _prompt_content(prompt: str, images: list[Path]) -> str:
-    # Official CLIs receive local paths; bridge calls use a separate multimodal body.
     image_lines = "\n".join(f"答卷图片：{p.resolve()}" for p in images)
     return f"{prompt}\n\n{image_lines}\n请调用工具读取上述本地图片并只输出要求的 JSON。"
 
@@ -185,41 +176,16 @@ def _run_official(cmd: list[str], input_text: str | None = None, timeout: int = 
         return stdout
 
 
-def call_codex(model: str, prompt: str, images: list[Path], reasoning_effort: str) -> str:
+def call_codex(model: str | None, prompt: str, images: list[Path], reasoning_effort: str) -> str:
     cmd = [
-        "codex", "exec", "--skip-git-repo-check", "--ephemeral", "--model", model,
+        "codex", "exec", "--skip-git-repo-check", "--ephemeral",
         "--config", f"model_reasoning_effort={reasoning_effort}",
     ]
+    if model:
+        cmd += ["--model", model]
     for image in images:
-        cmd += ["--image", str(image)]
-    return _run_official(cmd, prompt)
-
-
-def call_bridge(model: str, prompt: str, images: list[Path]) -> str:
-    """通过本地网桥调用模型（多模态直传，无冷启动开销）。"""
-    content: list[dict] = [{"type": "text", "text": prompt}]
-    for img in images:
-        b64 = base64.b64encode(img.read_bytes()).decode()
-        content.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{b64}"},
-        })
-    body = {
-        "model": normalize_model(model),
-        "temperature": 0,
-        "messages": [
-            {"role": "system", "content": "你是高中数学阅卷老师。只输出 JSON，不要解释。"},
-            {"role": "user", "content": content},
-        ],
-    }
-    req = Request(
-        BRIDGE,
-        data=json.dumps(body, ensure_ascii=False).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    raw = json.loads(_urlopen(req, timeout=180).read().decode())
-    text = raw["choices"][0]["message"]["content"].strip()
-    return re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.IGNORECASE).strip()
+        cmd += ["--image", str(image.resolve())]
+    return _run_official([*cmd, "--", "-"], prompt)
 
 
 def call_antigravity(model: str, prompt: str, images: list[Path], reasoning_effort: str | None = None) -> str:
@@ -497,10 +463,10 @@ def open_session(
     """若当前通道为 `antigravity` 且 `max_turns > 1`，创建可复用的常驻会话。"""
     if max_turns <= 1:
         return None
-    if select_provider(provider, model=model) != "antigravity":
+    if resolve_provider(provider, model) != "antigravity":
         return None
     return AgySession(
-        model=model,
+        model=provider_model("antigravity", model),
         reasoning_effort=reasoning_effort,
         max_turns=max_turns,
         cwd=cwd,
@@ -508,23 +474,26 @@ def open_session(
 
 
 def call_model(
-    model: str,
+    model: str | None,
     prompt: str,
     images: list[Path],
     provider: str = DEFAULT_PROVIDER,
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     session: AgySession | None = None,
 ) -> str:
-    selected = select_provider(provider, model=model)
+    selected = resolve_provider(provider, model)
+    selected_model = provider_model(selected, model)
     eff = reasoning_effort or DEFAULT_REASONING_EFFORT
-    if selected == "bridge":
-        raw = call_bridge(model, prompt, images)
+    if selected == "deepseek":
+        from .deepseek import call_deepseek
+
+        raw = call_deepseek(selected_model, prompt, images, reasoning_effort)
     elif selected == "codex":
-        raw = call_codex(normalize_model(model), prompt, images, eff)
+        raw = call_codex(selected_model, prompt, images, eff)
     elif session is not None:
         raw = session.ask(_prompt_content(prompt, images), expected_images=images)
     else:
-        raw = call_antigravity(model, prompt, images, reasoning_effort)
+        raw = call_antigravity(selected_model, prompt, images, reasoning_effort)
     return _extract_json_text(raw, selected)
 
 
@@ -541,8 +510,23 @@ def _rubric_text(questions: list[dict]) -> tuple[str, str]:
     return "\n\n".join(blocks), keys
 
 
+def _checked_scores(text: str, questions: list[dict]) -> dict:
+    scores = json.loads(text)
+    for question in questions:
+        number = str(question["number"])
+        entry = scores.get(number) if isinstance(scores, dict) else None
+        score = entry.get("score") if isinstance(entry, dict) else None
+        try:
+            finite = not isinstance(score, bool) and math.isfinite(float(score))
+        except (TypeError, ValueError, OverflowError):
+            finite = False
+        if not finite:
+            raise RuntimeError(f"模型未返回第 {number} 题的有效分数。")
+    return scores
+
+
 def grade_image(
-    model: str,
+    model: str | None,
     img: Path,
     questions: list[dict],
     provider: str = DEFAULT_PROVIDER,
@@ -560,7 +544,7 @@ def grade_image(
             f"极速输出，只输出一个纯 JSON 对象：{{{keys}}}"
         )
         raw = session.ask(prompt, expected_images=[img])
-        return json.loads(_extract_json_text(raw, "antigravity"))
+        return _checked_scores(_extract_json_text(raw, "antigravity"), questions)
 
     prompt = (
         "这是学生答题卡的扫描图。请逐题对照标准答案评分。\n"
@@ -569,18 +553,20 @@ def grade_image(
         "- 完全错误 / 未作答 → 0 分\n"
         "- 解答题按步骤给分，允许部分分\n"
         "- 极速输出：绝对不要输出任何给分理由或分析，只输出题号与得分数！\n"
-        "- 若后续在同一会话中继续发来新图片路径，每份均为不同学生的独立答卷，须重新读图独立给分。\n\n"
+        "- 若后续在同一会话中继续发来新图片路径，每份均为不同学生的独立答卷，须重新读图独立给分。\n"
+        "- 若图片没有读到或无法辨认，返回 {\"error\":\"无法读取答卷\"}。\n\n"
         + rubric
         + f"\n\n只输出一个纯 JSON 对象：{{{keys}}}"
     )
     if session is not None:
-        selected = select_provider(provider, model=model)
+        selected = resolve_provider(provider, model)
         if selected == "antigravity":
             raw = session.ask(_prompt_content(prompt, [img]), expected_images=[img])
+            scores = _checked_scores(_extract_json_text(raw, selected), questions)
             session.rubric_key = rubric_key
-            return json.loads(_extract_json_text(raw, selected))
+            return scores
 
-    return json.loads(call_model(model, prompt, [img], provider, reasoning_effort))
+    return _checked_scores(call_model(model, prompt, [img], provider, reasoning_effort), questions)
 
 
 def clamp(score, max_score: int) -> int:

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import api, cli, judge
+from src import api, cli, deepseek, judge
 
 
 def test_default_model_and_provider_use_hydrogen4():
@@ -21,24 +21,10 @@ def test_default_model_and_provider_use_hydrogen4():
     assert judge.resolve_antigravity_model("gemini-4-hydrogen", "max") == ("gemini-4-hydrogen-xhigh", "xhigh")
 
 
-def test_explicit_bridge_not_overridden_for_gemini(monkeypatch):
-    monkeypatch.setattr(judge, "resolve_provider", lambda provider: provider)
-    monkeypatch.setattr(judge, "call_bridge", lambda model, prompt, images: '{"12":{"score":15}}')
-    img = Path("tmp") / "test_explicit_bridge.jpg"
-    img.parent.mkdir(parents=True, exist_ok=True)
-    img.write_bytes(b"img")
-    try:
-        out = judge.call_model("gemini-4-hydrogen", "score", [img], provider="bridge")
-        assert out == '{"12":{"score":15}}'
-    finally:
-        img.unlink(missing_ok=True)
-
-
-def test_auto_provider_prefers_agy_for_hydrogen(monkeypatch):
-    monkeypatch.setattr(judge, "_bridge_available", lambda: True)
+def test_auto_selects_by_model_family(monkeypatch):
     monkeypatch.setattr(judge.shutil, "which", lambda name: "C:/agy.exe" if name == "agy" else "C:/codex.exe")
-    assert judge.select_provider("auto", model="hydrogen4") == "antigravity"
-    assert judge.select_provider("auto", model="gpt-6-luna") == "bridge"
+    assert judge.resolve_provider("auto", model="hydrogen4") == "antigravity"
+    assert judge.resolve_provider("auto", model="gpt-6-luna") == "codex"
 
 
 def test_clean_html_answer_extracts_embedded_latex():
@@ -270,6 +256,56 @@ def test_cmd_grade_dry_run_limits_to_one_writes_log_and_cleans_images(monkeypatc
     assert rows[0]["student"] == "58600001"
     assert rows[0]["result"] == "preview"
     assert rows[0]["model"] == "gemini-4-hydrogen-low"
+
+
+@pytest.mark.parametrize("provider,adapter,model", [
+    ("agy", "call_antigravity", "gemini-4-hydrogen"),
+    ("codex", "call_codex", None),
+    ("dsh", "call_deepseek", "deepseek-flash"),
+])
+@pytest.mark.parametrize("submit,response,expected", [
+    (False, '{"12":{"score":11}}', []),
+    (True, '{"12":{"score":11}}', [({"12,-1": 11}, "item-1")]),
+    (True, '{"notice":"no grade"}', []),
+])
+def test_direct_providers_share_submit_flow(monkeypatch, tmp_path, provider, adapter, model, submit, response, expected):
+    images_dir = tmp_path / "images"
+    images_dir.mkdir()
+    monkeypatch.setattr(cli, "IMGS", images_dir)
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setattr(cli, "OVER_LOG", tmp_path / "scores.csv")
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cli.api, "topic_default", lambda: "12,-1")
+    question = {"number": 12, "max_score": 15, "prompt": "试题", "standard_answer": "答案", "topic_key": "12,-1"}
+    monkeypatch.setattr(cli, "_questions", lambda topic: ([question], {}))
+    monkeypatch.setattr(cli.api, "progress", lambda *args: {})
+    monkeypatch.setattr(cli.api, "marking_message", lambda *args: "空队列")
+    papers = iter([{"detail": {"userCode": "student", "topicImageIds": ["image"]}, "item": {"id": '"item-1"'}}])
+    monkeypatch.setattr(cli.api, "next_paper", lambda topic: next(papers, {}))
+
+    def fake_download(url, path):
+        path.write_bytes(b"image")
+        return path
+
+    def score(selected_model, prompt, images, effort):
+        assert selected_model == model
+        assert "标准答案：答案" in prompt
+        assert images[0].read_bytes() == b"image"
+        return response
+
+    monkeypatch.setattr(cli.api, "download", fake_download)
+    monkeypatch.setattr(judge, "CONFIGURED_MODEL", None)
+    monkeypatch.setattr(judge.shutil, "which", lambda command: command)
+    monkeypatch.setattr(judge, "find_spec", lambda name: object())
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    monkeypatch.setattr(deepseek if provider == "dsh" else judge, adapter, score)
+    commits = []
+    monkeypatch.setattr(cli.api, "commit", lambda scores, item_id: commits.append((scores, item_id)) or {"code": 200})
+
+    flags = ["--submit"] if submit else []
+    assert cli.main(["grade", "--provider", provider, "--limit", "1", "--session-turns", "1", *flags]) == 0
+    assert commits == expected
+    assert not list(images_dir.iterdir())
 
 
 def test_cmd_grade_stops_on_repeated_stuck_student(monkeypatch, tmp_path):

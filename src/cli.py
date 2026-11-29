@@ -268,7 +268,7 @@ def cmd_grade(args) -> int:
     log_fields = ["student", "scores", "item_id", "image", "model", "result"]
     session_turns = getattr(args, "session_turns", judge.DEFAULT_SESSION_TURNS)
     eff = getattr(args, "reasoning_effort", None)
-    model_label = judge.active_model(args.model, eff)
+    model_label = judge.model_label(args.provider, args.model, eff)
 
     rows: list[dict] = []
     seen: set[str] = set()
@@ -453,7 +453,7 @@ def cmd_review(args) -> int:
 
     eff = getattr(args, "reasoning_effort", None)
     session_turns = getattr(args, "session_turns", judge.DEFAULT_SESSION_TURNS)
-    model_label = judge.active_model(args.model, eff)
+    model_label = judge.model_label(args.provider, args.model, eff)
     sess_ctx = judge.open_session(
         model=args.model,
         provider=args.provider,
@@ -555,7 +555,7 @@ def cmd_batch(args) -> int:
 
     eff = getattr(args, "reasoning_effort", None)
     session_turns = getattr(args, "session_turns", judge.DEFAULT_SESSION_TURNS)
-    print(f"共 {len(images)} 份，模型 {judge.active_model(args.model, eff)}，{args.workers} 路并发", flush=True)
+    print(f"共 {len(images)} 份，模型 {judge.model_label(args.provider, args.model, eff)}，{args.workers} 路并发", flush=True)
 
     tls = threading.local()
     sessions: list[judge.AgySession] = []
@@ -650,8 +650,8 @@ def cmd_revert(args) -> int:
 
 
 def _add_model_args(subparser: argparse.ArgumentParser) -> None:
-    subparser.add_argument("--model", default=judge.DEFAULT_MODEL)
-    subparser.add_argument("--provider", choices=["auto", "bridge", "codex", "antigravity"], default=judge.DEFAULT_PROVIDER)
+    subparser.add_argument("--model", default=judge.CONFIGURED_MODEL, help="视觉模型名（默认取决于所选通道）")
+    subparser.add_argument("--provider", choices=judge.PROVIDER_CHOICES, default=judge.DEFAULT_PROVIDER)
     subparser.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max"], default=None)
     subparser.add_argument("--session-turns", type=int, default=judge.DEFAULT_SESSION_TURNS, help="Antigravity 常驻会话连续判分上限（1=每次重开）")
 
@@ -704,16 +704,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    model = getattr(args, "model", None)
-    if model:
-        eff = getattr(args, "reasoning_effort", None)
-        prov = getattr(args, "provider", judge.DEFAULT_PROVIDER)
-        resolved = judge.active_model(model, eff) if prov in ("auto", "antigravity") else judge.normalize_model(model)
-        eff_label = eff or judge.resolve_antigravity_model(model, eff)[1]
-        turns = getattr(args, "session_turns", judge.DEFAULT_SESSION_TURNS)
-        print(f"模型 {resolved}；provider={prov}；effort={eff_label}；session_turns={turns}", flush=True)
-
     try:
+        if hasattr(args, "model"):
+            try:
+                args.provider = judge.resolve_provider(args.provider, args.model)
+            except (ValueError, RuntimeError) as exc:
+                print(f"[模型通道] {exc}", flush=True)
+                return 1
+            label = judge.model_label(args.provider, args.model, args.reasoning_effort)
+            print(f"模型 {label}，通道 {args.provider}", flush=True)
         return args.func(args)
     except api.AuthExpired as exc:
         print(f"\n[登录失效] {exc}")

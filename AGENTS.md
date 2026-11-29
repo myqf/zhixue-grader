@@ -26,7 +26,7 @@
 - Windows + PowerShell
 - 入口：项目根目录的 `zx.cmd`（自动用 `.venv`，没有则用系统 python）
 - 首次使用若报缺依赖：`powershell -ExecutionPolicy Bypass -File .\setup.ps1`
-- Antigravity 改卷默认使用 **Hydrogen 4（`gemini-4-hydrogen`）** + `--provider antigravity` + `--reasoning-effort low`（自动走 `agy` 常驻 `stream-json` 会话复用，避免每份冷启动耗时）；也支持显式指定 `auto` / `bridge` / `codex`
+- 默认使用 Antigravity 的 `gemini-4-hydrogen`，可通过 `--provider agy`、`--provider codex` 或 `--provider deepseek` 选择直连通道。安装和模型配置见 README。
 
 ## 命令速查
 
@@ -60,7 +60,8 @@
 ```
 zx.py / zx.cmd      统一入口
 src/api.py          智学网接口（取卷、提交、进度）
-src/judge.py        模型调用 + 撞额度自动回落
+src/judge.py        通道选择、模型调用和判分结果校验
+src/deepseek.py     DeepSeek Harness SDK 图片调用
 src/cli.py          子命令实现
 data/exam.json      题目与标准答案（离线 batch 用）
 data/config.json    当前试卷 id、大题列表

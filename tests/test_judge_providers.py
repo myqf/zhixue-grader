@@ -1,110 +1,76 @@
 import base64
-import json
-from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from src import cli, judge
+from src import deepseek
 
 
-def test_auto_prefers_bridge_without_checking_cli(monkeypatch):
-    monkeypatch.setattr(judge, "_bridge_available", lambda: True)
-    monkeypatch.setattr(judge.shutil, "which", lambda name: pytest.fail(f"unexpected CLI probe: {name}"))
-    assert judge.resolve_provider("auto") == "bridge"
-
-
-def test_auto_falls_back_to_codex_then_antigravity(monkeypatch):
-    monkeypatch.setattr(judge, "_bridge_available", lambda: False)
+def test_auto_falls_back_to_available_direct_provider(monkeypatch):
     monkeypatch.setattr(judge.shutil, "which", lambda name: "x" if name == "codex" else None)
     assert judge.resolve_provider("auto") == "codex"
 
     monkeypatch.setattr(judge.shutil, "which", lambda name: "x" if name == "agy" else None)
     assert judge.resolve_provider("auto") == "antigravity"
 
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
+    monkeypatch.setattr(judge, "find_spec", lambda name: object())
+    monkeypatch.setattr(judge.shutil, "which", lambda name: None)
+    assert judge.resolve_provider("auto") == "deepseek"
+    assert judge.resolve_provider("auto", model="deepseek-flash") == "deepseek"
 
-def test_explicit_bridge_does_not_probe_availability(monkeypatch):
-    monkeypatch.setattr(judge, "_bridge_available", lambda: pytest.fail("explicit bridge must not probe"))
-    assert judge.resolve_provider("bridge") == "bridge"
 
-
-def test_bridge_available_probes_v1_models(monkeypatch):
-    seen = {}
-
-    def fake_urlopen(url, timeout):
-        seen["url"] = url
-        seen["timeout"] = timeout
-        return object()
-
-    monkeypatch.setattr(judge, "urlopen", fake_urlopen)
-    assert judge._bridge_available() is True
-    assert seen == {
-        "url": "http://127.0.0.1:8788/v1/models",
-        "timeout": 2.0,
-    }
+def test_deepseek_reports_missing_setup(monkeypatch):
+    monkeypatch.setattr(judge, "find_spec", lambda name: None)
+    with pytest.raises(RuntimeError, match="SDK"):
+        judge.resolve_provider("dsh")
+    monkeypatch.setattr(judge, "find_spec", lambda name: object())
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="DEEPSEEK_API_KEY"):
+        judge.resolve_provider("deepseek")
 
 
 def test_explicit_antigravity_missing_is_clear(monkeypatch):
     monkeypatch.setattr(judge.shutil, "which", lambda name: None)
-    with pytest.raises(RuntimeError, match="Antigravity"):
+    with pytest.raises(RuntimeError, match="agy"):
         judge.resolve_provider("antigravity")
 
 
-def test_call_bridge_sends_text_and_base64_images(monkeypatch):
+def test_deepseek_sdk_sends_inline_images_with_detected_mime_type(monkeypatch, tmp_path):
     seen = {}
 
-    class Response:
-        def read(self):
-            return json.dumps({
-                "choices": [{"message": {"content": "```json\n{\"ok\": true}\n```"}}]
-            }).encode()
+    class Harness:
+        def __init__(self, **options):
+            seen.update(options)
 
-    def fake_urlopen(request, timeout):
-        seen["url"] = request.full_url
-        seen["timeout"] = timeout
-        seen["body"] = json.loads(request.data.decode())
-        return Response()
+        def __enter__(self):
+            return self
 
-    monkeypatch.setattr(judge, "urlopen", fake_urlopen)
-    image = Path("tmp") / "test_bridge_answer.jpg"
-    image.write_bytes(b"image-bytes")
-    try:
-        out = judge.call_bridge("gemini-3.8-flash", "score this", [image])
-    finally:
-        image.unlink(missing_ok=True)
+        def __exit__(self, *args):
+            seen["closed"] = True
 
-    assert out == '{"ok": true}'
-    assert seen["timeout"] == 180
-    assert seen["body"]["model"] == "gemini-3.8-flash"
-    assert seen["body"]["messages"][0] == {
-        "role": "system",
-        "content": "你是高中数学阅卷老师。只输出 JSON，不要解释。",
-    }
-    content = seen["body"]["messages"][1]["content"]
-    assert content[0] == {"type": "text", "text": "score this"}
-    assert content[1]["type"] == "image_url"
-    assert content[1]["image_url"]["url"] == (
-        "data:image/png;base64," + base64.b64encode(b"image-bytes").decode()
-    )
+        def run(self, content):
+            seen["content"] = content
+            return SimpleNamespace(finish_reason="completed", final_response='{"1":{"score":2}}')
 
+    monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=Harness))
+    image = tmp_path / "answer.jpg"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-def test_call_model_dispatches_bridge_and_extracts_json(monkeypatch):
-    image = Path("tmp") / "test_bridge_dispatch.jpg"
-    image.write_bytes(b"x")
-    try:
-        monkeypatch.setattr(judge, "resolve_provider", lambda provider: "bridge")
-        monkeypatch.setattr(judge, "call_bridge", lambda model, prompt, images: "{\"1\": {\"score\": 2}}")
-
-        assert judge.call_model("gemini-3.8-flash", "score", [image], "auto", "low") == (
-            '{"1": {"score": 2}}'
-        )
-    finally:
-        image.unlink(missing_ok=True)
+    assert deepseek.call_deepseek("deepseek-flash", "评分", [image], None) == '{"1":{"score":2}}'
+    assert seen["closed"]
+    assert seen["profile"] == "sdk-minimal"
+    assert seen["provider"] == "deepseek-official"
+    assert seen["model"] == "deepseek-flash"
+    assert seen["content"] == [
+        {"type": "text", "text": "评分"},
+        {"type": "image", "data": base64.b64encode(image.read_bytes()).decode(), "mimeType": "image/png"},
+    ]
 
 
 def test_official_cli_returns_when_a_descendant_inherits_output():
-    import sys
-
     sleeper = "import time; time.sleep(6)"
     script = (
         "import subprocess, sys; "
@@ -114,7 +80,8 @@ def test_official_cli_returns_when_a_descendant_inherits_output():
     assert judge._run_official([sys.executable, "-c", script], timeout=3) == "ready"
 
 
-def test_codex_command(monkeypatch):
+@pytest.mark.parametrize("model", [None, "gpt-6.1-terra"])
+def test_codex_command(monkeypatch, tmp_path, model):
     seen = {}
 
     def fake_run(cmd, input_text=None, timeout=600):
@@ -123,24 +90,24 @@ def test_codex_command(monkeypatch):
         return "{}"
 
     monkeypatch.setattr(judge, "_run_official", fake_run)
-    img = Path("tmp") / "test_codex.jpg"
+    img = tmp_path / "test_codex.jpg"
     img.write_bytes(b"x")
-    try:
-        out = judge.call_codex("gpt-6.1-terra", "score", [img], "medium")
-    finally:
-        img.unlink(missing_ok=True)
+    out = judge.call_codex(model, "score", [img], "medium")
     assert out == "{}"
     assert seen["cmd"][0:2] == ["codex", "exec"]
     assert "--image" in seen["cmd"]
+    assert ("--model" in seen["cmd"]) == bool(model)
+    assert seen["cmd"][-2:] == ["--", "-"]
     assert seen["input_text"] == "score"
     assert any("model_reasoning_effort=medium" in x for x in seen["cmd"])
 
 
-def test_three_commands_accept_bridge_provider():
+@pytest.mark.parametrize("provider", ["agy", "codex", "deepseek", "dsh", "auto"])
+def test_three_commands_accept_direct_providers(provider):
     parser = cli.build_parser()
     for command in ("grade", "review", "batch"):
-        args = parser.parse_args([command, "--provider", "bridge"])
-        assert args.provider == "bridge"
+        args = parser.parse_args([command, "--provider", provider])
+        assert args.provider == provider
 
 
 def test_review_does_not_expose_workers_option():
@@ -149,7 +116,8 @@ def test_review_does_not_expose_workers_option():
         parser.parse_args(["review", "--workers", "4"])
 
 
-def test_review_is_serial_and_does_not_use_workers(monkeypatch):
+@pytest.mark.parametrize("provider", ["antigravity", "codex", "deepseek"])
+def test_review_is_serial_and_does_not_use_workers(monkeypatch, tmp_path, provider):
     questions = [{"number": 10, "max_score": 2, "topic_key": "10,-1"}]
     papers = [
         {"student": "s1", "old": {"10,-1": 0}, "url": "u1", "item_id": "i1"},
@@ -172,7 +140,8 @@ def test_review_is_serial_and_does_not_use_workers(monkeypatch):
         return [paper]
 
     monkeypatch.setattr(cli, "_collect", fake_collect)
-    monkeypatch.setattr(cli.api, "download", lambda url, path: Path("tmp") / f"{url}.jpg")
+    monkeypatch.setattr(cli.api, "download", lambda url, path: tmp_path / f"{url}.jpg")
+    monkeypatch.setattr(cli.judge, "open_session", lambda **kwargs: None)
 
     def fake_grade(model, img, qs, provider, reasoning_effort):
         calls.append(f"grade-{img.stem}")
@@ -187,7 +156,7 @@ def test_review_is_serial_and_does_not_use_workers(monkeypatch):
         topic="",
         count=2,
         model="gemini-3.8-flash",
-        provider="bridge",
+        provider=provider,
         reasoning_effort="low",
         commit=True,
     )

@@ -2,6 +2,8 @@
 # Usage: powershell -ExecutionPolicy Bypass -File .\setup.ps1
 # NOTE: kept ASCII-only on purpose - Windows PowerShell 5.1 misparses UTF-8 without BOM.
 
+param([switch]$WithDeepSeek)
+
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
@@ -30,6 +32,12 @@ if (-not (Test-Path $venvPy)) {
 Write-Host 'Installing playwright / pymupdf / pypdf ...'
 & $venvPy -m pip install --quiet --upgrade pip
 & $venvPy -m pip install --quiet playwright pymupdf pypdf
+
+if ($WithDeepSeek) {
+    Write-Host 'Installing DeepSeek Harness Python SDK and its runtime ...'
+    & $venvPy -m pip install deepseek-harness-sdk==0.2.2rc2
+    if ($LASTEXITCODE -ne 0) { throw 'DeepSeek Harness SDK installation failed.' }
+}
 
 # 4) Browser engine (only the "login" command needs it)
 Write-Host 'Installing Chromium for playwright (skipped if present) ...'

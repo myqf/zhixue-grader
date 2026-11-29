@@ -13,7 +13,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 .\zx.cmd --help
 ```
 
-安装脚本会建立 `.venv`，安装 Python 依赖和 Playwright 使用的 Chromium。判分还需要一个已配置的模型通道，见下文。
+安装脚本会建立 `.venv`，安装 Python 依赖和 Playwright 使用的 Chromium。判分时任选下文一个模型通道即可。
 
 ## 在线阅卷
 
@@ -48,11 +48,33 @@ Copy-Item .\examples\exam.example.json .\data\exam.json
 
 ## 模型通道
 
-| 参数 | 准备工作 |
-| --- | --- |
-| `--provider antigravity` | 默认通道。安装并登录 Antigravity CLI，确保命令 `agy` 在 `PATH` 中。默认模型为 `gemini-4-hydrogen`。 |
-| `--provider codex --model <模型名>` | 安装并登录 Codex CLI，确保命令 `codex` 在 `PATH` 中。指定账号可用的模型。 |
-| `--provider bridge --model <模型名>` | 启动自己的多模态网桥。默认地址为 `http://127.0.0.1:8788/v1/chat/completions`，可通过 `ZHIXUE_BRIDGE` 指定其他地址。 |
-| `--provider auto` | 根据模型和本机安装情况选择通道。 |
+三个通道都可以直接判分，无需启动本地网桥。它们只负责读取答卷图片并返回分数，智学网账号和成绩提交由同一套脚本处理。
 
-`grade`、`review`、`batch` 都支持 `--provider` 和 `--model`。每个命令的 `--help` 可列出完整参数。本地会生成答卷图片和判分日志，仓库已忽略这些运行文件。
+| 参数 | 准备工作 | 默认模型 |
+| --- | --- | --- |
+| `--provider agy`（或 `antigravity`） | 安装并登录 Antigravity，确保 `agy` 在 `PATH` 中。省略 `--provider` 时使用此通道。 | `gemini-4-hydrogen` |
+| `--provider codex` | 安装并登录 Codex，确保 `codex` 在 `PATH` 中。 | Codex CLI 当前配置的模型 |
+| `--provider deepseek`（或 `dsh`） | 在 Windows x64 上运行下方安装命令，在当前 PowerShell 设置 `DEEPSEEK_API_KEY`。脚本使用官方 DeepSeek Harness Python SDK，通过子进程直接发送图片。 | `deepseek-flash` |
+
+首次使用 DeepSeek Harness 通道时安装 SDK。在 PowerShell 中设置你自己的 DeepSeek API Key。该通道使用独立的临时 Harness 目录，凭据由当前终端传给 SDK。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1 -WithDeepSeek
+$secureKey = Read-Host '请输入 DeepSeek API Key' -AsSecureString
+$env:DEEPSEEK_API_KEY = [pscredential]::new('deepseek', $secureKey).GetNetworkCredential().Password
+Remove-Variable secureKey
+```
+
+脚本从当前终端读取密钥。请在同一个 PowerShell 窗口里运行判分命令。模型和 SDK 细节见 [DeepSeek 视觉文档](https://api-docs.deepseek.com/guides/vision/) 和 [Harness Python SDK 文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/python/sdk/README.md)。
+
+选择其中一条试批命令。`--model` 可指定当前通道支持的视觉模型。
+
+```powershell
+.\zx.cmd grade --provider agy --model gemini-4-hydrogen --limit 1
+.\zx.cmd grade --provider codex --limit 1
+.\zx.cmd grade --provider deepseek --model deepseek-flash --limit 1
+```
+
+核对试批结果后，给所选命令加 `--submit` 即可提交一份初评分数。回评使用 `review --provider <通道> --count 1`，确认后加 `--commit`。离线 `batch` 同样支持这三个通道。
+
+`--provider auto` 会优先按明确的模型系列选择通道，否则选择已配置的通道。判分调用出错时会保留当前通道。模型必须返回每道题的有效分数，该份结果才会进入提交环节。本地运行产生的答卷图片和判分日志已被 Git 忽略。
