@@ -102,6 +102,42 @@ def test_codex_command(monkeypatch, tmp_path, model):
     assert any("model_reasoning_effort=medium" in x for x in seen["cmd"])
 
 
+def test_codex_reuses_server_with_independent_grading_threads(monkeypatch, tmp_path):
+    session = judge.CodexSession("gpt-6.2-sol", "low")
+    events = []
+    requests = []
+    thread_index = 0
+
+    def request(method, parameters, deadline, on_event=None):
+        nonlocal thread_index
+        requests.append((method, parameters))
+        if method == "thread/start":
+            thread_index += 1
+            return {"thread": {"id": str(thread_index)}}
+        if method == "turn/start":
+            thread = parameters["threadId"]
+            events.extend([
+                {"method": "item/completed", "params": {"threadId": thread, "item": {
+                    "type": "agentMessage", "text": '{"12":{"score":2}}',
+                }}},
+                {"method": "turn/completed", "params": {"threadId": thread, "turn": {"status": "completed"}}},
+            ])
+        return {}
+
+    monkeypatch.setattr(session, "_start", lambda: None)
+    monkeypatch.setattr(session, "_request", request)
+    monkeypatch.setattr(session, "_read", lambda deadline: events.pop(0))
+    question = {"number": 12, "prompt": "题目", "standard_answer": "答案", "max_score": 3}
+    for name in ("first.png", "second.png"):
+        assert judge.grade_image(None, tmp_path / name, [question], "codex", session=session) == {"12": {"score": 2}}
+
+    assert [method for method, _ in requests] == ["thread/start", "turn/start", "thread/unsubscribe"] * 2
+    turns = [params for method, params in requests if method == "turn/start"]
+    assert [params["threadId"] for params in turns] == ["1", "2"]
+    assert all(params["effort"] == "low" and params["outputSchema"]["required"] == ["12"] for params in turns)
+    assert [params["input"][1]["path"] for params in turns] == [str(tmp_path / "first.png"), str(tmp_path / "second.png")]
+
+
 @pytest.mark.parametrize("provider", ["agy", "codex", "deepseek", "dsh", "auto"])
 def test_three_commands_accept_direct_providers(provider):
     parser = cli.build_parser()

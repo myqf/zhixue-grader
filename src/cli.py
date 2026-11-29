@@ -289,6 +289,7 @@ def cmd_grade(args) -> int:
     try:
         while len(rows) < max_rows and attempts < max_attempts:
             attempts += 1
+            t_fetch = time.perf_counter()
             nxt = api.next_paper(topic)
             det = nxt.get("detail") or {}
             user = det.get("userCode")
@@ -335,7 +336,7 @@ def cmd_grade(args) -> int:
                 seen.discard(user)
                 continue
 
-            t_paper = time.time()
+            t_judge = time.perf_counter()
             try:
                 res = None
                 for attempt in range(3):
@@ -353,6 +354,7 @@ def cmd_grade(args) -> int:
                     time.sleep(2)
                     continue
 
+                t_scored = time.perf_counter()
                 scores = _score_map(res, qs)
                 iid = api.item_id_of(nxt.get("item") or {})
                 row = {
@@ -373,19 +375,24 @@ def cmd_grade(args) -> int:
                             break
                         time.sleep(0.8)
                     row["result"] = "success" if commit_ok else f"failed: {json.dumps(r, ensure_ascii=False)[:100]}"
+                t_committed = time.perf_counter()
 
                 rows.append(row)
                 _append_log(OVER_LOG, [row], log_fields)
 
-                dt_one = time.time() - t_paper
                 avg_dt = (time.time() - t_start) / len(rows)
-                print(f"[{len(rows)}] {user}  {scores}  ({dt_one:.1f}s, 均 {avg_dt:.1f}s/份) -> {row['result']}", flush=True)
+                print(
+                    f"[{len(rows)}] {user}  {scores}  (取卷及下载 {t_judge - t_fetch:.1f}s，"
+                    f"判分 {t_scored - t_judge:.1f}s，提交 {t_committed - t_scored:.1f}s，均 {avg_dt:.1f}s/份)"
+                    f" -> {row['result']}",
+                    flush=True,
+                )
 
                 if args.submit and row["result"] != "success":
                     print(f"提交返回异常，中止批量提交: {row['result']}", flush=True)
                     break
             finally:
-                _cleanup_images(img_path, *IMGS.glob("*.*"))
+                _cleanup_images(img_path, img)
     finally:
         if sess_ctx is not None:
             sess_ctx.close()
@@ -653,7 +660,7 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--model", default=judge.CONFIGURED_MODEL, help="视觉模型名（默认取决于所选通道）")
     subparser.add_argument("--provider", choices=judge.PROVIDER_CHOICES, default=judge.DEFAULT_PROVIDER)
     subparser.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max"], default=None)
-    subparser.add_argument("--session-turns", type=int, default=judge.DEFAULT_SESSION_TURNS, help="Antigravity 常驻会话连续判分上限（1=每次重开）")
+    subparser.add_argument("--session-turns", type=int, default=judge.DEFAULT_SESSION_TURNS, help="Antigravity 每会话判分上限，设为 1 时 AGY 和 Codex 都逐份启动")
 
 
 def build_parser() -> argparse.ArgumentParser:

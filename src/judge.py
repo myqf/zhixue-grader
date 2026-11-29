@@ -22,6 +22,8 @@ import time
 from importlib.util import find_spec
 from pathlib import Path
 
+from .codex_session import CodexSession
+
 CONFIGURED_MODEL = os.environ.get("ZHIXUE_MODEL")
 DEFAULT_MODEL = CONFIGURED_MODEL or "gemini-4-hydrogen"
 DEFAULT_PROVIDER = os.environ.get("ZHIXUE_PROVIDER", "antigravity")
@@ -459,11 +461,14 @@ def open_session(
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
     max_turns: int = DEFAULT_SESSION_TURNS,
     cwd: Path | None = None,
-) -> AgySession | None:
-    """若当前通道为 `antigravity` 且 `max_turns > 1`，创建可复用的常驻会话。"""
+) -> AgySession | CodexSession | None:
+    """在支持的模型通道复用子进程。max_turns=1 保留单次调用模式。"""
     if max_turns <= 1:
         return None
-    if resolve_provider(provider, model) != "antigravity":
+    selected = resolve_provider(provider, model)
+    if selected == "codex":
+        return CodexSession(provider_model(selected, model), reasoning_effort or DEFAULT_REASONING_EFFORT)
+    if selected != "antigravity":
         return None
     return AgySession(
         model=provider_model("antigravity", model),
@@ -525,16 +530,31 @@ def _checked_scores(text: str, questions: list[dict]) -> dict:
     return scores
 
 
+def _score_schema(questions: list[dict]) -> dict:
+    score = {
+        "type": "object",
+        "properties": {"score": {"type": ["number", "null"]}},
+        "required": ["score"],
+        "additionalProperties": False,
+    }
+    properties = {str(q["number"]): score for q in questions}
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
 def grade_image(
     model: str | None,
     img: Path,
     questions: list[dict],
     provider: str = DEFAULT_PROVIDER,
     reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
-    session: AgySession | None = None,
+    session: AgySession | CodexSession | None = None,
 ) -> dict:
     """返回 `{题号: {"score": 分数}}`。复用会话时仅首轮发送完整评分细则。"""
     rubric, keys = _rubric_text(questions)
+    if isinstance(session, CodexSession):
+        prompt = "根据下列评分细则独立批改附图。等价解法照常给分，错误或空白为 0 分，部分正确按步骤给分。图片无法辨认时 score 返回 null。\n\n"
+        return _checked_scores(session.ask(prompt + rubric, [img], _score_schema(questions)), questions)
+
     rubric_key = f"{hash(rubric)}:{keys}"
 
     if session is not None and session.has_rubric(rubric_key):

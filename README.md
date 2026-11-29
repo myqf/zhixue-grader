@@ -53,7 +53,7 @@ Copy-Item .\examples\exam.example.json .\data\exam.json
 | 参数 | 准备工作 | 默认模型 |
 | --- | --- | --- |
 | `--provider agy`（或 `antigravity`） | 安装并登录 Antigravity，确保 `agy` 在 `PATH` 中。省略 `--provider` 时使用此通道。 | `gemini-4-hydrogen` |
-| `--provider codex` | 安装并登录 Codex，确保 `codex` 在 `PATH` 中。 | Codex CLI 当前配置的模型 |
+| `--provider codex` | 安装并登录支持 App Server 的 Codex CLI，确保 `codex` 在 `PATH` 中。脚本会复用 CLI 进程，每份卷单独判分。 | Codex CLI 当前配置的模型 |
 | `--provider deepseek`（或 `dsh`） | 在 Windows x64 上运行下方安装命令，在当前 PowerShell 设置 `DEEPSEEK_API_KEY`。脚本使用官方 DeepSeek Harness Python SDK，通过子进程直接发送图片。 | `deepseek-flash` |
 
 首次使用 DeepSeek Harness 通道时安装 SDK。在 PowerShell 中设置你自己的 DeepSeek API Key。该通道使用独立的临时 Harness 目录，凭据由当前终端传给 SDK。
