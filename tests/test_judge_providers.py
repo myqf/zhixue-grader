@@ -1,5 +1,6 @@
 import base64
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,68 +39,48 @@ def test_explicit_antigravity_missing_is_clear(monkeypatch):
         judge.resolve_provider("antigravity")
 
 
-def test_deepseek_sdk_sends_inline_images_with_detected_mime_type(monkeypatch, tmp_path):
-    seen = {}
+def test_deepseek_reuses_and_rotates_sdk_runtime(monkeypatch, tmp_path):
+    instances = []
 
     class Harness:
         def __init__(self, **options):
-            seen.update(options)
+            self.options = options
+            self.calls = []
+            self.closed = False
+            instances.append(self)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
-            seen["closed"] = True
+            self.closed = True
 
         def run(self, content):
-            seen["content"] = content
+            self.calls.append(content)
             return SimpleNamespace(finish_reason="completed", final_response='{"1":{"score":2}}')
 
     monkeypatch.setitem(sys.modules, "deepseek_harness", SimpleNamespace(DeepSeekHarness=Harness))
     image = tmp_path / "answer.jpg"
     image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    assert deepseek.call_deepseek("deepseek-flash", "评分", [image], None) == '{"1":{"score":2}}'
-    assert seen["closed"]
-    assert seen["profile"] == "sdk-minimal"
-    assert seen["provider"] == "deepseek-official"
-    assert seen["model"] == "deepseek-flash"
-    assert seen["content"] == [
-        {"type": "text", "text": "评分"},
+    adapter = deepseek.DeepSeekSession("deepseek-flash", None, max_turns=2)
+    try:
+        for index in range(3):
+            assert adapter.ask(f"评分 {index}", [image]) == '{"1":{"score":2}}'
+    finally:
+        adapter.close()
+
+    first, second = instances
+    assert [len(first.calls), len(second.calls)] == [2, 1]
+    assert first.closed and second.closed
+    assert all(not Path(instance.options["cwd"]).exists() for instance in instances)
+    assert first.options["profile"] == "sdk-minimal"
+    assert first.options["provider"] == "deepseek-official"
+    assert first.options["model"] == "deepseek-flash"
+    assert first.calls[0] == [
+        {"type": "text", "text": "评分 0"},
         {"type": "image", "data": base64.b64encode(image.read_bytes()).decode(), "mimeType": "image/png"},
     ]
-
-
-def test_official_cli_returns_when_a_descendant_inherits_output():
-    sleeper = "import time; time.sleep(6)"
-    script = (
-        "import subprocess, sys; "
-        f"subprocess.Popen([sys.executable, '-c', {sleeper!r}]); "
-        "print('ready', flush=True)"
-    )
-    assert judge._run_official([sys.executable, "-c", script], timeout=3) == "ready"
-
-
-@pytest.mark.parametrize("model", [None, "gpt-6.1-terra"])
-def test_codex_command(monkeypatch, tmp_path, model):
-    seen = {}
-
-    def fake_run(cmd, input_text=None, timeout=600):
-        seen["cmd"] = cmd
-        seen["input_text"] = input_text
-        return "{}"
-
-    monkeypatch.setattr(judge, "_run_official", fake_run)
-    img = tmp_path / "test_codex.jpg"
-    img.write_bytes(b"x")
-    out = judge.call_codex(model, "score", [img], "medium")
-    assert out == "{}"
-    assert seen["cmd"][0:2] == ["codex", "exec"]
-    assert "--image" in seen["cmd"]
-    assert ("--model" in seen["cmd"]) == bool(model)
-    assert seen["cmd"][-2:] == ["--", "-"]
-    assert seen["input_text"] == "score"
-    assert any("model_reasoning_effort=medium" in x for x in seen["cmd"])
 
 
 def test_codex_reuses_server_with_independent_grading_threads(monkeypatch, tmp_path):

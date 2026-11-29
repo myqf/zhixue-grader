@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src import api, cli, deepseek, judge
+from src import api, cli, judge
 
 
 def test_default_model_and_provider_use_hydrogen4():
@@ -259,9 +259,9 @@ def test_cmd_grade_dry_run_limits_to_one_writes_log_and_cleans_images(monkeypatc
 
 
 @pytest.mark.parametrize("provider,adapter,model", [
-    ("agy", "call_antigravity", "gemini-4-hydrogen"),
-    ("codex", "call_codex", None),
-    ("dsh", "call_deepseek", "deepseek-flash"),
+    ("agy", judge.AgySession, "gemini-4-hydrogen-low"),
+    ("codex", judge.CodexSession, None),
+    ("dsh", judge.DeepSeekSession, "deepseek-flash"),
 ])
 @pytest.mark.parametrize("submit,response,expected", [
     (False, '{"12":{"score":11}}', []),
@@ -287,10 +287,15 @@ def test_direct_providers_share_submit_flow(monkeypatch, tmp_path, provider, ada
         path.write_bytes(b"image")
         return path
 
-    def score(selected_model, prompt, images, effort):
-        assert selected_model == model
+    calls = []
+
+    def score(session, prompt, images=None, schema=None, *, expected_images=None):
+        assert session.model == model
+        if provider != "codex":
+            assert session.max_turns == 2
         assert "标准答案：答案" in prompt
-        assert images[0].read_bytes() == b"image"
+        assert (images or expected_images)[0].read_bytes() == b"image"
+        calls.append(session)
         return response
 
     monkeypatch.setattr(cli.api, "download", fake_download)
@@ -298,12 +303,13 @@ def test_direct_providers_share_submit_flow(monkeypatch, tmp_path, provider, ada
     monkeypatch.setattr(judge.shutil, "which", lambda command: command)
     monkeypatch.setattr(judge, "find_spec", lambda name: object())
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-only")
-    monkeypatch.setattr(deepseek if provider == "dsh" else judge, adapter, score)
+    monkeypatch.setattr(adapter, "ask", score)
     commits = []
     monkeypatch.setattr(cli.api, "commit", lambda scores, item_id: commits.append((scores, item_id)) or {"code": 200})
 
     flags = ["--submit"] if submit else []
     assert cli.main(["grade", "--provider", provider, "--limit", "1", "--session-turns", "1", *flags]) == 0
+    assert calls and all(session is calls[0] for session in calls)
     assert commits == expected
     assert not list(images_dir.iterdir())
 

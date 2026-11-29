@@ -565,12 +565,12 @@ def cmd_batch(args) -> int:
     print(f"共 {len(images)} 份，模型 {judge.model_label(args.provider, args.model, eff)}，{args.workers} 路并发", flush=True)
 
     tls = threading.local()
-    sessions: list[judge.AgySession] = []
+    sessions: list[judge.GradingSession] = []
     sessions_lock = threading.Lock()
 
     def _worker_session():
         sess = getattr(tls, "session", None)
-        if sess is None and not getattr(tls, "disabled", False):
+        if sess is None:
             sess = judge.open_session(
                 model=args.model,
                 provider=args.provider,
@@ -578,12 +578,9 @@ def cmd_batch(args) -> int:
                 max_turns=session_turns,
                 cwd=ROOT,
             )
-            if sess is None:
-                tls.disabled = True
-            else:
-                tls.session = sess
-                with sessions_lock:
-                    sessions.append(sess)
+            tls.session = sess
+            with sessions_lock:
+                sessions.append(sess)
         return sess
 
     def work(img: Path) -> tuple[Path, dict | None, str | None]:
@@ -660,7 +657,7 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--model", default=judge.CONFIGURED_MODEL, help="视觉模型名（默认取决于所选通道）")
     subparser.add_argument("--provider", choices=judge.PROVIDER_CHOICES, default=judge.DEFAULT_PROVIDER)
     subparser.add_argument("--reasoning-effort", choices=["low", "medium", "high", "xhigh", "max"], default=None)
-    subparser.add_argument("--session-turns", type=int, default=judge.DEFAULT_SESSION_TURNS, help="Antigravity 每会话判分上限，设为 1 时 AGY 和 Codex 都逐份启动")
+    subparser.add_argument("--session-turns", type=int, default=judge.DEFAULT_SESSION_TURNS, help="AGY / DeepSeek 每个进程的判分轮次上限（最小为 2）")
 
 
 def build_parser() -> argparse.ArgumentParser:

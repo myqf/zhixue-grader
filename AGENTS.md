@@ -26,7 +26,7 @@
 - Windows + PowerShell
 - 入口：项目根目录的 `zx.cmd`（自动用 `.venv`，没有则用系统 python）
 - 首次使用若报缺依赖：`powershell -ExecutionPolicy Bypass -File .\setup.ps1`
-- 默认使用 Antigravity 的 `gemini-4-hydrogen`，可通过 `--provider agy`、`--provider codex` 或 `--provider deepseek` 选择直连通道。安装和模型配置见 README。
+- 默认使用 Antigravity 的 `gemini-4-hydrogen`，可通过 `--provider agy`、`--provider codex` 或 `--provider deepseek` 选择直连通道。三个通道都在一次任务中复用模型进程。安装和模型配置见 README。
 
 ## 命令速查
 

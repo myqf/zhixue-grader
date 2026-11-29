@@ -1,10 +1,4 @@
-"""判分：直接调用 Antigravity、Codex 或 DeepSeek Harness。
-
-特性：
-- 默认使用 Antigravity 官方 CLI + Gemini 4 Hydrogen（`gemini-4-hydrogen`）
-- 在线批量 / 回评 / 离线并发可复用 `AgySession`（`--input-format stream-json`），
-  跳过每份答卷近 30 秒的 CLI 冷启动开销，并校验每轮确实读取了目标答题卡图片
-"""
+"""复用 Antigravity、Codex 或 DeepSeek Harness 进程进行视觉判分。"""
 
 from __future__ import annotations
 
@@ -16,19 +10,20 @@ import queue
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
+from contextlib import closing, nullcontext
 from importlib.util import find_spec
 from pathlib import Path
 
 from .codex_session import CodexSession
+from .deepseek import DeepSeekSession
 
 CONFIGURED_MODEL = os.environ.get("ZHIXUE_MODEL")
 DEFAULT_MODEL = CONFIGURED_MODEL or "gemini-4-hydrogen"
 DEFAULT_PROVIDER = os.environ.get("ZHIXUE_PROVIDER", "antigravity")
 DEFAULT_REASONING_EFFORT = os.environ.get("ZHIXUE_REASONING_EFFORT", "low")
-DEFAULT_SESSION_TURNS = max(1, int(os.environ.get("ZHIXUE_SESSION_TURNS", "15") or "15"))
+DEFAULT_SESSION_TURNS = max(2, int(os.environ.get("ZHIXUE_SESSION_TURNS", "15") or "15"))
 
 _PROVIDER_ALIASES = {"agy": "antigravity", "dsh": "deepseek", "deepseek-harness": "deepseek"}
 _PROVIDER_CLIS = {"antigravity": "agy", "codex": "codex"}
@@ -151,60 +146,6 @@ def _prompt_content(prompt: str, images: list[Path]) -> str:
     return f"{prompt}\n\n{image_lines}\n请调用工具读取上述本地图片并只输出要求的 JSON。"
 
 
-def _run_official(cmd: list[str], input_text: str | None = None, timeout: int = 600) -> str:
-    run_kwargs: dict = {
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-    }
-    if input_text is None:
-        run_kwargs["stdin"] = subprocess.DEVNULL
-    else:
-        run_kwargs["input"] = input_text
-
-    # Windows 子进程的后代可能继承输出句柄。用临时文件避免等待管道关闭。
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        try:
-            proc = subprocess.run(cmd, stdout=out, stderr=err, **run_kwargs)
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"官方 CLI 不可用: {cmd[0]}") from exc
-        out.seek(0)
-        stdout = out.read().decode("utf-8", errors="replace").strip()
-        if proc.returncode:
-            err.seek(0)
-            stderr = err.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"官方 CLI 失败（退出码 {proc.returncode}）：{(stderr or stdout)[-1000:]}")
-        return stdout
-
-
-def call_codex(model: str | None, prompt: str, images: list[Path], reasoning_effort: str) -> str:
-    cmd = [
-        "codex", "exec", "--skip-git-repo-check", "--ephemeral",
-        "--config", f"model_reasoning_effort={reasoning_effort}",
-    ]
-    if model:
-        cmd += ["--model", model]
-    for image in images:
-        cmd += ["--image", str(image.resolve())]
-    return _run_official([*cmd, "--", "-"], prompt)
-
-
-def call_antigravity(model: str, prompt: str, images: list[Path], reasoning_effort: str | None = None) -> str:
-    """单轮调用官方 Antigravity CLI（无会话复用）。"""
-    resolved_model, resolved_effort = resolve_antigravity_model(model, reasoning_effort)
-    content = _prompt_content(prompt, images)
-    cmd = [
-        "agy",
-        f"--print={content}",
-        "--model", resolved_model,
-        "--effort", resolved_effort,
-        "--output-format", "json",
-        "--disable-slash-commands",
-    ]
-    return _run_official(cmd)
-
-
 def _extract_json_text(raw: str, selected: str) -> str:
     text = raw.strip()
     try:
@@ -243,7 +184,7 @@ class AgySession:
         turn_timeout: float = 90.0,
     ) -> None:
         self.model, self.effort = resolve_antigravity_model(model, reasoning_effort)
-        self.max_turns = max(1, int(max_turns))
+        self.max_turns = max(2, int(max_turns))
         self.cwd = cwd
         self.init_timeout = init_timeout
         self.turn_timeout = turn_timeout
@@ -455,51 +396,29 @@ class AgySession:
                 pass
 
 
+GradingSession = AgySession | CodexSession | DeepSeekSession
+
+
 def open_session(
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     provider: str = DEFAULT_PROVIDER,
-    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
+    reasoning_effort: str | None = None,
     max_turns: int = DEFAULT_SESSION_TURNS,
     cwd: Path | None = None,
-) -> AgySession | CodexSession | None:
-    """在支持的模型通道复用子进程。max_turns=1 保留单次调用模式。"""
-    if max_turns <= 1:
-        return None
+) -> GradingSession:
+    """为本次阅卷打开对应通道的可复用进程。"""
     selected = resolve_provider(provider, model)
+    selected_model = provider_model(selected, model)
     if selected == "codex":
-        return CodexSession(provider_model(selected, model), reasoning_effort or DEFAULT_REASONING_EFFORT)
-    if selected != "antigravity":
-        return None
+        return CodexSession(selected_model, reasoning_effort or DEFAULT_REASONING_EFFORT)
+    if selected == "deepseek":
+        return DeepSeekSession(selected_model, reasoning_effort, max_turns)
     return AgySession(
-        model=provider_model("antigravity", model),
+        model=selected_model,
         reasoning_effort=reasoning_effort,
         max_turns=max_turns,
         cwd=cwd,
     )
-
-
-def call_model(
-    model: str | None,
-    prompt: str,
-    images: list[Path],
-    provider: str = DEFAULT_PROVIDER,
-    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
-    session: AgySession | None = None,
-) -> str:
-    selected = resolve_provider(provider, model)
-    selected_model = provider_model(selected, model)
-    eff = reasoning_effort or DEFAULT_REASONING_EFFORT
-    if selected == "deepseek":
-        from .deepseek import call_deepseek
-
-        raw = call_deepseek(selected_model, prompt, images, reasoning_effort)
-    elif selected == "codex":
-        raw = call_codex(selected_model, prompt, images, eff)
-    elif session is not None:
-        raw = session.ask(_prompt_content(prompt, images), expected_images=images)
-    else:
-        raw = call_antigravity(selected_model, prompt, images, reasoning_effort)
-    return _extract_json_text(raw, selected)
 
 
 def _rubric_text(questions: list[dict]) -> tuple[str, str]:
@@ -546,47 +465,39 @@ def grade_image(
     img: Path,
     questions: list[dict],
     provider: str = DEFAULT_PROVIDER,
-    reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
-    session: AgySession | CodexSession | None = None,
+    reasoning_effort: str | None = None,
+    session: GradingSession | None = None,
 ) -> dict:
-    """返回 `{题号: {"score": 分数}}`。复用会话时仅首轮发送完整评分细则。"""
+    """返回经校验的分数。调用方可为整批答卷提供一个会话。"""
     rubric, keys = _rubric_text(questions)
-    if isinstance(session, CodexSession):
-        prompt = "根据下列评分细则独立批改附图。等价解法照常给分，错误或空白为 0 分，部分正确按步骤给分。图片无法辨认时 score 返回 null。\n\n"
-        return _checked_scores(session.ask(prompt + rubric, [img], _score_schema(questions)), questions)
+    scope = nullcontext(session) if session is not None else closing(open_session(model, provider, reasoning_effort))
+    with scope as active:
+        if isinstance(active, CodexSession):
+            prompt = "根据下列评分细则独立批改附图。等价解法照常给分，错误或空白为 0 分，部分正确按步骤给分。图片无法辨认时 score 返回 null。\n\n"
+            return _checked_scores(active.ask(prompt + rubric, [img], _score_schema(questions)), questions)
 
-    rubric_key = f"{hash(rubric)}:{keys}"
-
-    if session is not None and session.has_rubric(rubric_key):
         prompt = (
-            f"继续批改下一份独立学生答卷。必须先调用工具读取本地图片：{img.resolve()}\n"
-            "严格按本会话第1轮的题干、标准答案与评分要点独立评分，严禁参考前序学生的分数或作答。\n"
-            f"极速输出，只输出一个纯 JSON 对象：{{{keys}}}"
+            "根据下列评分细则独立批改答卷。等价解法照常给分，完全错误或空白为 0 分，部分正确按步骤给分。\n"
+            "没读到图片或无法辨认时返回 {\"error\":\"无法读取答卷\"}。\n\n"
+            + rubric
+            + f"\n\n只输出一个纯 JSON 对象：{{{keys}}}"
         )
-        raw = session.ask(prompt, expected_images=[img])
-        return _checked_scores(_extract_json_text(raw, "antigravity"), questions)
+        if isinstance(active, DeepSeekSession):
+            return _checked_scores(_extract_json_text(active.ask(prompt, [img]), "deepseek"), questions)
 
-    prompt = (
-        "这是学生答题卡的扫描图。请逐题对照标准答案评分。\n"
-        "评分规则：\n"
-        "- 与标准答案等价（写法不同也算对）→ 满分\n"
-        "- 完全错误 / 未作答 → 0 分\n"
-        "- 解答题按步骤给分，允许部分分\n"
-        "- 极速输出：绝对不要输出任何给分理由或分析，只输出题号与得分数！\n"
-        "- 若后续在同一会话中继续发来新图片路径，每份均为不同学生的独立答卷，须重新读图独立给分。\n"
-        "- 若图片没有读到或无法辨认，返回 {\"error\":\"无法读取答卷\"}。\n\n"
-        + rubric
-        + f"\n\n只输出一个纯 JSON 对象：{{{keys}}}"
-    )
-    if session is not None:
-        selected = resolve_provider(provider, model)
-        if selected == "antigravity":
-            raw = session.ask(_prompt_content(prompt, [img]), expected_images=[img])
-            scores = _checked_scores(_extract_json_text(raw, selected), questions)
-            session.rubric_key = rubric_key
-            return scores
-
-    return _checked_scores(call_model(model, prompt, [img], provider, reasoning_effort), questions)
+        rubric_key = f"{hash(rubric)}:{keys}"
+        if active.has_rubric(rubric_key):
+            prompt = (
+                f"继续批改下一份独立学生答卷。必须先调用工具读取本地图片：{img.resolve()}\n"
+                "严格按本会话第1轮的题干、标准答案与评分要点独立评分，严禁参考前序学生的分数或作答。\n"
+                f"极速输出，只输出一个纯 JSON 对象：{{{keys}}}"
+            )
+        else:
+            prompt = _prompt_content(prompt, [img])
+        raw = active.ask(prompt, expected_images=[img])
+        scores = _checked_scores(_extract_json_text(raw, "antigravity"), questions)
+        active.rubric_key = rubric_key
+        return scores
 
 
 def clamp(score, max_score: int) -> int:

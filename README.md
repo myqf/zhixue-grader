@@ -48,13 +48,13 @@ Copy-Item .\examples\exam.example.json .\data\exam.json
 
 ## 模型通道
 
-三个通道都可以直接判分，无需启动本地网桥。它们只负责读取答卷图片并返回分数，智学网账号和成绩提交由同一套脚本处理。
+三个通道都通过复用进程连续判分，无需启动本地网桥。它们只负责读取答卷图片并返回分数，智学网账号和成绩提交由同一套脚本处理。
 
 | 参数 | 准备工作 | 默认模型 |
 | --- | --- | --- |
-| `--provider agy`（或 `antigravity`） | 安装并登录 Antigravity，确保 `agy` 在 `PATH` 中。省略 `--provider` 时使用此通道。 | `gemini-4-hydrogen` |
+| `--provider agy`（或 `antigravity`） | 安装并登录支持 `stream-json` 的 Antigravity CLI，确保 `agy` 在 `PATH` 中。省略 `--provider` 时使用此通道。 | `gemini-4-hydrogen` |
 | `--provider codex` | 安装并登录支持 App Server 的 Codex CLI，确保 `codex` 在 `PATH` 中。脚本会复用 CLI 进程，每份卷单独判分。 | Codex CLI 当前配置的模型 |
-| `--provider deepseek`（或 `dsh`） | 在 Windows x64 上运行下方安装命令，在当前 PowerShell 设置 `DEEPSEEK_API_KEY`。脚本使用官方 DeepSeek Harness Python SDK，通过子进程直接发送图片。 | `deepseek-flash` |
+| `--provider deepseek`（或 `dsh`） | 在 Windows x64 上运行下方安装命令，在当前 PowerShell 设置 `DEEPSEEK_API_KEY`。官方 SDK 复用同一个 Harness 进程，每份答卷开启独立会话。 | `deepseek-flash` |
 
 首次使用 DeepSeek Harness 通道时安装 SDK。在 PowerShell 中设置你自己的 DeepSeek API Key。该通道使用独立的临时 Harness 目录，凭据由当前终端传给 SDK。
 
@@ -78,3 +78,5 @@ Remove-Variable secureKey
 核对试批结果后，给所选命令加 `--submit` 即可提交一份初评分数。回评使用 `review --provider <通道> --count 1`，确认后加 `--commit`。离线 `batch` 同样支持这三个通道。
 
 `--provider auto` 会优先按明确的模型系列选择通道，否则选择已配置的通道。判分调用出错时会保留当前通道。模型必须返回每道题的有效分数，该份结果才会进入提交环节。本地运行产生的答卷图片和判分日志已被 Git 忽略。
+
+AGY 和 DeepSeek 默认每 15 份轮换一次进程，可用 `--session-turns` 调整轮换间隔，最小为 2。Codex 在本次任务中复用同一个进程，每份答卷单独开启判分会话。
