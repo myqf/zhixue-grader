@@ -1,0 +1,14 @@
+{
+  "questions": [
+    {
+      "number": 1,
+      "prompt": "解方程 x + 2 = 5，并写出步骤。",
+      "standard_answer": "两边同时减去 2，得 x = 3。",
+      "max_score": 2,
+      "scoring_points": [
+        "正确移项得 1 分。",
+        "得到 x = 3 再得 1 分。"
+      ]
+    }
+  ]
+}
