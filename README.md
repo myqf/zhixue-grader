@@ -15,6 +15,51 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 安装脚本会建立 `.venv`，安装 Python 依赖和 Playwright 使用的 Chromium。判分时任选下文一个模型通道即可。
 
+## 多平台、多账号（第一阶段）
+
+原来的命令仍然使用智学网默认账号，不需要迁移旧数据。新增全局参数须放在子命令之前：
+
+```powershell
+.\zx.cmd platforms
+.\zx.cmd accounts
+.\zx.cmd accounts --check
+.\zx.cmd --platform zhixue --account teacher-a login --url '<个人阅卷页HTTPS地址>'
+.\zx.cmd --platform zhixue --account teacher-a check-login
+.\zx.cmd --platform zhixue --account teacher-a status
+.\zx.cmd --platform zhixue --account teacher-a grade --limit 1
+```
+
+账号别名不是登录用户名，不保存密码；每次首次登录由获授权的操作者在独立浏览器窗口完成。不同账号的会话、试卷、答卷图、判分日志均在各自目录下，同一账号不可同时运行多个任务。其他平台不会调用智学网接口。
+
+| 平台参数 | 平台 | 当前完成度 |
+| --- | --- | --- |
+| zhixue | 智学网 | 保留既有在线适配；新增账号隔离和只读登录检测 |
+| qitian | 七天网络 | 通用浏览器会话验证、离线判分 |
+| haofenshu | 好分数 | 同上 |
+| wuyue | 五岳阅卷 | 同上 |
+| yuexiaoer | 阅小二 | 同上 |
+| huahan | 华翰云 | 同上 |
+| guangda | 光大阅卷 | 同上 |
+
+其他平台仍需真实授权教师账号验证，**尚不支持在线取卷、自动录分或在线进度接口**。平台域名是参考项目中的候选域名，若实际学校入口不匹配请核实后调整注册表，而非忽略安全检查。通用登录示例：
+
+```powershell
+.\zx.cmd --platform qitian --account teacher-a login --url '<登录后教师工作台HTTPS地址>' --success-selector '<登录后才出现的唯一CSS元素>'
+.\zx.cmd --platform qitian --account teacher-a check-login
+```
+
+唯一 CSS 标记须经操作者在已登录和未登录页面分别确认，不能使用公共导航或任意文本。登录后若跨域跳转，请使用最终受保护页面的地址。检测结果可能为有效、需要登录或无法确认：网络异常或元素变化不会被视作登录成功。退出码 0=有效、2=未登录/失效、3=无法确认；其他平台未通过适配验证的在线命令也返回 3。`accounts` 仅列本地保存状态，`accounts --check` 才逐个实时检测。
+
+非默认账号的目录示例：
+
+- `data/profiles/zhixue/teacher-a/`：独立登录状态和试卷配置
+- `logs/profiles/zhixue/teacher-a/`：独立判分日志
+- `images/profiles/zhixue/teacher-a/`：独立答卷图片
+
+离线判分将示例 exam.json 复制到相应账号的 data 目录，运行 `--platform qitian --account teacher-a batch --dir <授权脱敏图片目录>`。不要共享会话文件、上传学生隐私或未经授权使用他人账号；外部模型处理必须符合学校及平台的数据规则。默认只生成判分建议，核对后再决定是否在授权范围内录分。
+
+架构参考（仅参考功能和设计，不复制第三方代码）：[AI-Marker-Suite](https://github.com/five-plus-one/AI-Marker-Suite)、[zhixue-math-grader](https://github.com/yiyfy12138-lab/zhixue-math-grader)、[MagicMirror](https://github.com/Xuuyuan/MagicMirror)。
+
 ## 在线阅卷
 
 1. 在有阅卷权限的智学网账号中复制个人阅卷页的完整地址。
