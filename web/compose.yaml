@@ -1,0 +1,14 @@
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    env_file: .env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - webdata:/app/data
+    restart: unless-stopped
+    stop_grace_period: 60s
+volumes:
+  webdata:
