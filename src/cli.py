@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import api, judge
+from . import api, judge, platforms, profiles
 from .paths import (
     BATCH_LOG,
     CONFIG,
@@ -109,6 +109,7 @@ def cmd_login(args) -> int:
     if not url and not args.headless:
         url = input("请粘贴阅卷页 URL：").strip()
 
+    platforms.require_url('zhixue', url)
     paper_match = re.search(r"markingPaperId=([a-f0-9-]+)", unquote(unquote(url)))
     requested_paper = paper_match.group(1) if paper_match else ""
     if args.headless and not requested_paper:
@@ -198,6 +199,76 @@ def cmd_login(args) -> int:
 
 
 # ---------------------------------------------------------------- status
+
+
+def cmd_platforms(args) -> int:
+    for key, platform in platforms.PLATFORMS.items():
+        mode = "在线智学网既有适配 + 离线判分" if platform.online_grading else "登录会话管理 + 离线判分（在线适配待验证）"
+        print(f"{key}: {platform.title} | {mode}")
+    return 0
+
+
+def cmd_accounts(args) -> int:
+    results = []
+    for key, platform in platforms.PLATFORMS.items():
+        root = profiles.paths.DATA / "profiles" / key
+        names = [x.name for x in root.iterdir() if x.is_dir()] if root.exists() else []
+        if key == "zhixue" and profiles.paths.STATE.exists():
+            names.append("default")
+        for name in sorted(set(names)):
+            try:
+                p = profiles.profile_paths(key, name)
+            except ValueError:
+                continue
+            state = "已保存会话（未实时验证）" if p["STATE"].exists() else "未登录"
+            print(f"{key}/{name}: {state}", flush=True)
+            if args.check:
+                check_args = argparse.Namespace(platform=key, account=name, wait=args.wait)
+                try:
+                    with profiles.profile_scope(key, name, __import__(__name__, fromlist=[""]), api):
+                        results.append(cmd_check_login(check_args))
+                except ValueError:
+                    print("无法确认：账号任务正在运行或配置无效")
+                    results.append(3)
+    return 3 if 3 in results else 2 if 2 in results else 0
+
+
+def cmd_check_login(args) -> int:
+    if not STATE.exists() or not CONFIG.exists():
+        print("未配置登录态，请先运行 login")
+        return 2
+    if args.platform == "zhixue":
+        try:
+            topic = api.topic_default()
+            result = api.progress(topic, topic.split(",")[0])
+            if result.get("done") is not None and result.get("total") is not None:
+                print("登录有效：授权试卷进度接口返回有效数据")
+                return 0
+            print("无法确认登录状态：当前试卷无有效进度数据")
+            return 3
+        except api.AuthExpired:
+            print("登录失效或无阅卷权限，请重新登录")
+            return 2
+        except Exception:
+            print("无法确认登录状态：网络或平台响应异常")
+            return 3
+    result = platforms.browse_session(args.platform, STATE, CONFIG, wait=args.wait)
+    print({"verified": "登录有效（已核对配置的受保护页面元素）",
+           "login_required": "需要重新登录", "not_configured": "未配置登录态",
+           "unknown": "无法确认登录状态，请检查网络与页面标记"}[result])
+    return 0 if result == "verified" else 2 if result in ("login_required", "not_configured") else 3
+
+
+def cmd_login_dispatch(args) -> int:
+    if args.platform == "zhixue":
+        return cmd_login(args)
+    if args.headless:
+        return cmd_check_login(args)
+    result = platforms.browse_session(args.platform, STATE, CONFIG, url=args.url,
+                                      selector=args.success_selector, wait=args.wait,
+                                      interactive=True)
+    print("已验证并保存独立会话" if result == "verified" else "未确认登录成功，未保存新会话")
+    return 0 if result == "verified" else 2
 
 
 def cmd_status(args) -> int:
@@ -544,7 +615,7 @@ IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
 def cmd_batch(args) -> int:
     if not EXAM.exists():
-        raise SystemExit("缺少 data/exam.json（离线判分需要题目与标准答案）")
+        raise SystemExit(f"缺少 {EXAM}（离线判分需要题目与标准答案）")
     qs = json.loads(EXAM.read_text(encoding="utf-8"))["questions"]
     for q in qs:
         q.setdefault("topic_key", f"{q['number']},-1")
@@ -662,15 +733,26 @@ def _add_model_args(subparser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="zx", description="智学网智能改卷（默认干跑，不加 --submit/--commit 不写成绩）"
+        prog="zx", description="多平台阅卷会话与智学网智能改卷（默认干跑）"
     )
+    p.add_argument("--platform", choices=list(platforms.PLATFORMS), default="zhixue")
+    p.add_argument("--account", type=profiles.account_name, default="default", help="独立账号别名，默认兼容已有智学网配置")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    lp = sub.add_parser("login", help="登录智学网并记住试卷/大题")
+    lp = sub.add_parser("login", help="人工登录并保存独立会话（智学网同时记住试卷/大题）")
     lp.add_argument("--url", default="", help="阅卷页 URL；不给则用上次的")
     lp.add_argument("--wait", type=int, default=600, help="等待登录的秒数")
     lp.add_argument("--headless", action="store_true", help="用已保存的登录态在后台刷新，不打开窗口")
-    lp.set_defaults(func=cmd_login)
+    lp.add_argument("--success-selector", default="", help="其他平台登录后唯一可见的教师工作台元素（CSS）")
+    lp.set_defaults(func=cmd_login_dispatch)
+    cp = sub.add_parser("check-login", help="验证登录状态（不写成绩）")
+    cp.add_argument("--wait", type=int, default=15)
+    cp.set_defaults(func=cmd_check_login)
+    ap = sub.add_parser("accounts", help="列出本地账号（不输出凭据）")
+    ap.add_argument("--check", action="store_true", help="逐个实时检查本地账号，不提交分数")
+    ap.add_argument("--wait", type=int, default=15, help="其他平台每个账号的页面检查等待时间")
+    ap.set_defaults(func=cmd_accounts)
+    sub.add_parser("platforms", help="列出支持的平台与能力").set_defaults(func=cmd_platforms)
 
     sp = sub.add_parser("status", help="看进度与剩余队列")
     sp.add_argument("--topic", default="")
@@ -708,6 +790,26 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    try:
+        if args.cmd in ("accounts", "platforms"):
+            return args.func(args)
+        if args.platform != "zhixue" and args.cmd in ("grade", "review", "revert", "status"):
+            print("该平台尚未通过在线批改适配验证。请使用授权导出的脱敏图片运行 batch，或 check-login 检查会话。")
+            return 3
+        with profiles.profile_scope(args.platform, args.account, __import__(__name__, fromlist=[""]), api):
+            return _run_command(args)
+    except ValueError as exc:
+        print(f"[配置错误] {exc}")
+        return 1
+    except api.AuthExpired as exc:
+        print(f"\n[登录失效] {exc}")
+        return 2
+    except KeyboardInterrupt:
+        print("\n已中断（已处理记录已实时落盘）")
+        return 130
+
+
+def _run_command(args) -> int:
     try:
         if hasattr(args, "model"):
             try:
